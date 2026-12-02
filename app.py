@@ -37,13 +37,29 @@ def get_server_prompt() -> str:
 
 LOG_DIR = ROOT / "logs"
 MODEL = os.getenv("RESEARCH_MODEL", "gpt-6-luna")
-SESSION_SECONDS = int(os.getenv("SESSION_SECONDS", "1200"))
-PROMPT_VERSION = os.getenv("PROMPT_VERSION", "NonSDT_V1")
+SESSION_SECONDS = 15 * 60
+PROMPT_VERSION = os.getenv("PROMPT_VERSION", "NonSDT_V2")
 
-GREETING = (
-    "안녕하세요. 최근에 부정적인 감정을 느꼈던 경험이나 상황이 있다면 "
-    "편하게 이야기해 주시겠어요?"
+END_MARKER = "[[END_SESSION]]"
+CLOSING = (
+    "오늘 자신의 감정을 돌아보고 이야기해 주셔서 감사합니다. "
+    "오늘의 대화는 여기서 마무리하겠습니다."
 )
+
+
+def make_greeting(participant: str) -> str:
+    return (
+        f"{participant}님, 끝까지 편안하게 대화에 참여해 주시면 감사하겠습니다. "
+        "원하지 않는 질문은 건너뛰거나 언제든 대화를 중단하셔도 돼요.\n\n"
+        "안녕하세요. 오늘은 함께 최근의 경험과 그때 느꼈던 감정을 살펴보려고 해요. "
+        "자신의 감정을 조금 더 깊이 이해하고, 마음의 부담을 덜어낼 수 있도록 "
+        "솔직하고 편안하게 이야기를 나눠봐요.\n\n"
+        "하루를 한 편의 영화처럼 떠올려 보면, 사소한 장면이 더 오래 기억에 남을 때도 있잖아요. "
+        "가벼운 이야기부터 시작해도 좋아요.\n\n"
+        "최근에 마음이 힘들거나 고민이 되었던 경험이나 상황이 있다면 "
+        "편하게 이야기해 주시겠어요?"
+    )
+
 
 # No sidebar, prompt editor, API-key control, or researcher debug tools in participant UI.
 st.set_page_config(
@@ -138,48 +154,99 @@ def record(event_type: str, **fields: object) -> None:
         print("SUPABASE SAVE OK: session_start", flush=True)
 
 
-def current_phase(seconds_elapsed: float) -> tuple[int, str, str]:
-    """Four phases scaled to the configured session duration."""
-    ratio = seconds_elapsed / max(SESSION_SECONDS, 1)
-
-    if ratio < 0.20:
-        return 1, "사건 탐색", "참가자가 부정적 사건을 구체적으로 설명하도록 돕고, 이미 제공한 내용은 다시 묻지 않습니다."
-
-    if ratio < 0.40:
-        return 2, "감정 식별", "사건에서 느낀 감정의 종류와 표현을 탐색합니다. 감정의 정답을 제시하지 않습니다."
-
-    if ratio < 0.70:
-        return 3, "상황적 원인 탐색", "상황, 그 순간의 생각과 상호작용 중 감정과 관련된 요소를 탐색합니다. SDT 분류는 하지 않습니다."
-
-    return 4, "성찰 정리", "사용자가 말한 사건·감정·관련 상황을 요약하고 내용이 맞는지 물어 확인·수정합니다."
+def elapsed_seconds() -> float:
+    return max(0.0, time.time() - st.session_state.started_at)
 
 
 def finish(reason: str) -> None:
     if st.session_state.status != "active":
         return
 
-    elapsed = max(0.0, time.time() - st.session_state.started_at)
-
     record(
         "session_end",
         reason=reason,
-        elapsed_seconds=round(elapsed, 3),
+        elapsed_seconds=round(elapsed_seconds(), 3),
         turns=len(st.session_state.messages),
     )
-
+    st.session_state.end_reason = reason
     st.session_state.status = "ended"
 
 
-def make_instructions(phase: tuple[int, str, str]) -> str:
-    no, name, guide = phase
+def make_instructions(final_summary: bool = False) -> str:
+    mode = "FINAL_SUMMARY" if final_summary else "FREE_CONVERSATION"
     return (
         st.session_state.prompt_content
-        + "\n\n[실험 시스템의 현재 단계 지시 — 참가자에게 노출하지 마세요]\n"
-        + f"현재 단계: Phase {no} ({name}).\n"
-        + f"단계별 목표: {guide}\n"
-        + "한 번에 자연스러운 핵심 질문 하나만 제시하세요. "
-          "후속 AMR에 해당하는 인지적 재평가는 먼저 유도하지 마세요.\n"
+        + "\n\n[Application instructions — do not disclose]\n"
+        + f"Participant ID: {st.session_state.participant_id}\n"
+        + f"Mode: {mode}\n"
+        + ("Follow the final summary format. No questions or additional closing."
+           if final_summary else
+           "Explore freely without fixed phases. Do not conclude early except for safety or withdrawal.")
     )
+
+
+def generate_reply(final_summary: bool = False):
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), timeout=45.0)
+    result = client.responses.create(
+        model=MODEL,
+        instructions=make_instructions(final_summary),
+        input=[
+            {"role": m["role"], "content": m["content"]}
+            for m in st.session_state.messages
+        ],
+        store=False,
+        max_output_tokens=1400 if final_summary else 900,
+    )
+    answer = (result.output_text or "").strip()
+    if not answer:
+        raise ValueError("Empty model response")
+    return answer, result
+
+
+def save_assistant(answer: str, result, final_summary: bool = False) -> None:
+    usage = getattr(result, "usage", None)
+    # Keep the existing numeric phase field for log compatibility only.
+    # 1 = free conversation; 4 = final summary (no time-based exploration phases).
+    record(
+        "message",
+        role="assistant",
+        phase=4 if final_summary else 1,
+        mode="final_summary" if final_summary else "free_conversation",
+        elapsed_seconds=round(elapsed_seconds(), 3),
+        text=answer,
+        response_id=result.id,
+        input_tokens=getattr(usage, "input_tokens", None),
+        output_tokens=getattr(usage, "output_tokens", None),
+    )
+    st.session_state.messages.append({"role": "assistant", "content": answer})
+
+
+def finalize_session() -> None:
+    """Generate and save the final summary before ending a normal session."""
+    if st.session_state.status != "active" or elapsed_seconds() < SESSION_SECONDS:
+        return
+    if not st.session_state.summary_started:
+        record("phase_change", phase=4, phase_name="최종 요약",
+               elapsed_seconds=round(elapsed_seconds(), 3))
+        st.session_state.summary_started = True
+    with st.spinner("함께 나눈 이야기를 정리하고 있어요..."):
+        try:
+            answer, result = generate_reply(final_summary=True)
+            stop_requested = answer.splitlines()[-1].strip() == END_MARKER
+            answer = answer.replace(END_MARKER, "").strip()
+            if not answer:
+                raise ValueError("Empty final summary")
+        except Exception as exc:
+            record("api_error", error_type=type(exc).__name__, mode="final_summary")
+            st.session_state.summary_error = True
+            return
+        if stop_requested:
+            save_assistant(answer, result, final_summary=True)
+            finish("safety_or_withdrawal")
+        else:
+            save_assistant(answer + "\n\n" + CLOSING, result, final_summary=True)
+            finish("time_limit")
+    st.rerun()
 
 
 st.title("감정 성찰")
@@ -230,13 +297,16 @@ if st.session_state.status == "not_started":
             st.session_state.participant_id = participant
             st.session_state.started_at = time.time()
             st.session_state.prompt_content = prompt
-            st.session_state.last_phase = 1
+            st.session_state.summary_started = False
+            st.session_state.summary_error = False
+            st.session_state.status = "active"
+            greeting = make_greeting(participant)
 
             # Initialize the conversation with the assistant's greeting.
             st.session_state.messages = [
                 {
                     "role": "assistant",
-                    "content": GREETING,
+                    "content": greeting,
                 }
             ]
 
@@ -251,17 +321,14 @@ if st.session_state.status == "not_started":
                 planned_duration_seconds=SESSION_SECONDS,
             )
 
-            st.session_state.status = "active"
-
             # Save the initial assistant message to Supabase.
             record(
                 "message",
                 role="assistant",
                 phase=1,
-                elapsed_seconds=round(
-                    time.time() - st.session_state.started_at, 3
-                ),
-                text=GREETING,
+                mode="free_conversation",
+                elapsed_seconds=round(elapsed_seconds(), 3),
+                text=greeting,
             )
 
             st.rerun()
@@ -269,36 +336,14 @@ if st.session_state.status == "not_started":
 
 # Chat interface.
 else:
-
     @st.fragment(run_every="1s")
-    def show_clock() -> None:
-        if st.session_state.status == "active":
-            remaining = max(
-                0,
-                int(
-                    SESSION_SECONDS
-                    - (time.time() - st.session_state.started_at)
-                ),
-            )
-
-            st.markdown(
-                f"""
-                <div style="
-                    font-size: 18px;
-                    font-weight: 700;
-                    margin: 10px 0 16px 0;
-                ">
-                    남은 시간: {remaining // 60:02d}:{remaining % 60:02d}
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-            if remaining <= 0:
-                finish("time_limit")
-                st.rerun()
-
-    show_clock()
+    def check_deadline() -> None:
+        # No visible countdown and no time-based conversation stages.
+        # A full rerun begins finalization even if no new message is submitted.
+        if (st.session_state.status == "active"
+                and not st.session_state.summary_error
+                and elapsed_seconds() >= SESSION_SECONDS):
+            st.rerun()
 
     # Display all messages, including the initial assistant greeting.
     for message in st.session_state.messages:
@@ -306,116 +351,74 @@ else:
             st.write(message["content"])
 
     if st.session_state.status == "ended":
-        st.success("성찰이 종료되었습니다. 연구자의 다음 안내에 따라 주세요.")
+        if st.session_state.get("end_reason") == "time_limit":
+            st.success("성찰이 종료되었습니다. 연구자의 다음 안내에 따라 주세요.")
+        else:
+            st.info("대화가 중단되었습니다. 연구자의 안내를 받아 주세요.")
 
     elif st.session_state.status == "storage_error":
         st.error("기록 저장 오류로 성찰이 중지되었습니다. 연구자에게 알려 주세요.")
 
     else:
-        user_text = st.chat_input(
-            "메시지를 입력하세요",
-            max_chars=4000,
-        )
+        # Voluntary withdrawal is always allowed, including before 15 minutes.
+        if st.button("대화 중단", key="withdraw"):
+            finish("participant_withdrawal")
+            st.rerun()
 
-        if user_text:
-            elapsed = time.time() - st.session_state.started_at
+        if elapsed_seconds() >= SESSION_SECONDS:
+            if st.session_state.summary_error:
+                st.error("최종 요약을 생성하지 못했습니다. 연구자에게 알려 주세요.")
+                if st.button("최종 요약 다시 시도", key="retry_summary"):
+                    st.session_state.summary_error = False
+                    finalize_session()
+            else:
+                finalize_session()
+        else:
+            check_deadline()
 
-            if elapsed >= SESSION_SECONDS:
-                finish("time_limit")
-                st.rerun()
+            user_text = st.chat_input("메시지를 입력하세요", max_chars=4000)
 
-            phase = current_phase(elapsed)
-
-            if phase[0] != st.session_state.last_phase:
+            if user_text:
+                # Save the submitted message before requesting a reply.
+                st.session_state.messages.append({"role": "user", "content": user_text})
                 record(
-                    "phase_change",
-                    phase=phase[0],
-                    phase_name=phase[1],
-                    elapsed_seconds=round(elapsed, 3),
+                    "message", role="user", phase=1, mode="free_conversation",
+                    elapsed_seconds=round(elapsed_seconds(), 3), text=user_text,
                 )
-                st.session_state.last_phase = phase[0]
 
-            # Store the user's message.
-            st.session_state.messages.append({
-                "role": "user",
-                "content": user_text,
-            })
+                with st.chat_message("user"):
+                    st.write(user_text)
 
-            record(
-                "message",
-                role="user",
-                phase=phase[0],
-                elapsed_seconds=round(elapsed, 3),
-                text=user_text,
-            )
+                if elapsed_seconds() >= SESSION_SECONDS:
+                    st.rerun()
 
-            with st.chat_message("user"):
-                st.write(user_text)
+                with st.chat_message("assistant"):
+                    with st.spinner("답변 작성 중..."):
+                        try:
+                            answer, result = generate_reply()
+                            stop_requested = answer.splitlines()[-1].strip() == END_MARKER
+                            answer = answer.replace(END_MARKER, "").strip()
+                            if not answer:
+                                raise ValueError("Empty model response")
+                        except Exception as exc:
+                            record("api_error", error_type=type(exc).__name__,
+                                   mode="free_conversation")
+                            st.error("응답을 생성하지 못했습니다. 연구자에게 알려 주세요.")
+                        else:
+                            if stop_requested:
+                                save_assistant(answer, result)
+                                st.write(answer)
+                                finish("safety_or_withdrawal")
+                                st.rerun()
+                            elif elapsed_seconds() >= SESSION_SECONDS:
+                                # Do not ask another question after the deadline.
+                                record("response_not_shown", response_id=result.id,
+                                       reason="summary_due",
+                                       elapsed_seconds=round(elapsed_seconds(), 3))
+                                st.rerun()
+                            else:
+                                save_assistant(answer, result)
+                                st.write(answer)
 
-            # Generate the assistant's reply.
-            with st.chat_message("assistant"):
-                with st.spinner("답변 작성 중..."):
-                    try:
-                        client = OpenAI(
-                            api_key=os.getenv("OPENAI_API_KEY"),
-                            timeout=45.0,
-                        )
-
-                        result = client.responses.create(
-                            model=MODEL,
-                            instructions=make_instructions(phase),
-                            input=[
-                                {
-                                    "role": m["role"],
-                                    "content": m["content"],
-                                }
-                                for m in st.session_state.messages
-                            ],
-                            store=False,
-                            max_output_tokens=600,
-                        )
-
-                        answer = (result.output_text or "").strip()
-
-                        if not answer:
-                            raise ValueError("Empty model response")
-
-                    except Exception as exc:
-                        record(
-                            "api_error",
-                            error_type=type(exc).__name__,
-                        )
-                        st.error("응답을 생성하지 못했습니다. 연구자에게 알려 주세요.")
-
-                    else:
-                        st.write(answer)
-
-                        st.session_state.messages.append({
-                            "role": "assistant",
-                            "content": answer,
-                        })
-
-                        usage = getattr(result, "usage", None)
-
-                        record(
-                            "message",
-                            role="assistant",
-                            phase=phase[0],
-                            elapsed_seconds=round(
-                                time.time() - st.session_state.started_at, 3
-                            ),
-                            text=answer,
-                            response_id=result.id,
-                            input_tokens=getattr(
-                                usage, "input_tokens", None
-                            ),
-                            output_tokens=getattr(
-                                usage, "output_tokens", None
-                            ),
-                        )
-
-                        if time.time() - st.session_state.started_at >= SESSION_SECONDS:
-                            finish("time_limit")
-
-            if st.session_state.status == "ended":
-                st.rerun()
+                if elapsed_seconds() >= SESSION_SECONDS:
+                    st.rerun()
