@@ -17,7 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 import streamlit as st
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import APIConnectionError, OpenAI
 from supabase import create_client
 
 ROOT = Path(__file__).resolve().parent
@@ -38,6 +38,11 @@ def get_server_prompt() -> str:
 LOG_DIR = ROOT / "logs"
 MODEL = os.getenv("RESEARCH_MODEL", "gpt-6-luna")
 SESSION_SECONDS = 15 * 60
+API_TIMEOUT_SECONDS = 60.0
+CHAT_MAX_OUTPUT_TOKENS = 3000
+SUMMARY_MAX_OUTPUT_TOKENS = 4000
+API_MAX_ATTEMPTS = 2  # Initial request plus one application-level retry.
+CHAT_ERROR_MESSAGE = "응답을 생성하지 못했습니다. 한 번 더 말해주세요"
 PROMPT_VERSION = os.getenv("PROMPT_VERSION", "NonSDT_V4")
 
 END_MARKER = "[[END_SESSION]]"
@@ -203,22 +208,105 @@ def make_instructions(final_summary: bool = False) -> str:
     )
 
 
-def generate_reply(final_summary: bool = False):
-    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), timeout=45.0)
-    result = client.responses.create(
-        model=MODEL,
-        instructions=make_instructions(final_summary),
-        input=[
-            {"role": m["role"], "content": m["content"]}
-            for m in st.session_state.messages
-        ],
-        store=False,
-        max_output_tokens=1400 if final_summary else 900,
+class ResponseGenerationError(ValueError):
+    """An API result was returned, but it cannot be shown to the participant."""
+
+    def __init__(self, reason: str, retryable: bool = True):
+        super().__init__(reason)
+        self.reason = reason
+        self.retryable = retryable
+
+
+def is_retryable(exc: Exception) -> bool:
+    if isinstance(exc, ResponseGenerationError):
+        return exc.retryable
+    if isinstance(exc, APIConnectionError):  # Also includes APITimeoutError.
+        return True
+    status_code = getattr(exc, "status_code", None)
+    return isinstance(status_code, int) and (
+        status_code in (408, 409, 429) or status_code >= 500
     )
-    answer = (result.output_text or "").strip()
-    if not answer:
-        raise ValueError("Empty model response")
-    return answer, result
+
+
+def generate_reply(final_summary: bool = False):
+    mode = "final_summary" if final_summary else "free_conversation"
+    max_tokens = SUMMARY_MAX_OUTPUT_TOKENS if final_summary else CHAT_MAX_OUTPUT_TOKENS
+    client = None
+
+    for attempt in range(1, API_MAX_ATTEMPTS + 1):
+        result = None
+        try:
+            if client is None:
+                # Disable SDK retries so the total number of attempts is explicit.
+                client = OpenAI(
+                    api_key=os.getenv("OPENAI_API_KEY"),
+                    timeout=API_TIMEOUT_SECONDS,
+                    max_retries=0,
+                )
+            result = client.responses.create(
+                model=MODEL,
+                instructions=make_instructions(final_summary),
+                input=[
+                    {"role": m["role"], "content": m["content"]}
+                    for m in st.session_state.messages
+                ],
+                store=False,
+                max_output_tokens=max_tokens,
+            )
+            status = getattr(result, "status", None)
+            incomplete_reason = getattr(getattr(result, "incomplete_details", None), "reason", None)
+            if status == "incomplete":
+                raise ResponseGenerationError(
+                    "incomplete_response", retryable=incomplete_reason != "content_filter"
+                )
+            if status not in (None, "completed"):
+                raise ResponseGenerationError("non_completed_response", retryable=False)
+            answer = (result.output_text or "").strip()
+            if not answer.replace(END_MARKER, "").strip():
+                raise ResponseGenerationError("empty_output")
+        except Exception as exc:
+            # Keep diagnostic metadata, not raw API error bodies or participant text.
+            usage = getattr(result, "usage", None)
+            output_details = getattr(usage, "output_tokens_details", None)
+            response_error = getattr(result, "error", None)
+            will_retry = (
+                attempt < API_MAX_ATTEMPTS
+                and is_retryable(exc)
+                and (final_summary or elapsed_seconds() < SESSION_SECONDS)
+            )
+            record(
+                "api_error",
+                mode=mode,
+                attempt=attempt,
+                max_attempts=API_MAX_ATTEMPTS,
+                will_retry=will_retry,
+                elapsed_seconds=round(elapsed_seconds(), 3),
+                error_type=type(exc).__name__,
+                failure_reason=getattr(exc, "reason", None),
+                status_code=getattr(exc, "status_code", None),
+                error_code=getattr(exc, "code", None) or getattr(response_error, "code", None),
+                request_id=getattr(exc, "request_id", None) or getattr(result, "_request_id", None),
+                response_id=getattr(result, "id", None),
+                response_status=getattr(result, "status", None),
+                incomplete_reason=getattr(getattr(result, "incomplete_details", None), "reason", None),
+                input_tokens=getattr(usage, "input_tokens", None),
+                output_tokens=getattr(usage, "output_tokens", None),
+                reasoning_tokens=getattr(output_details, "reasoning_tokens", None),
+                max_output_tokens=max_tokens,
+                timeout_seconds=API_TIMEOUT_SECONDS,
+            )
+            if not will_retry:
+                raise
+            # Never ask another ordinary conversation question past the deadline.
+            if not final_summary and elapsed_seconds() >= SESSION_SECONDS:
+                raise
+        else:
+            if attempt > 1:
+                record(
+                    "api_retry_success", mode=mode, attempt=attempt,
+                    response_id=result.id, elapsed_seconds=round(elapsed_seconds(), 3),
+                )
+            return answer, result
 
 
 def save_assistant(answer: str, result, final_summary: bool = False) -> None:
@@ -254,9 +342,9 @@ def finalize_session() -> None:
             answer = answer.replace(END_MARKER, "").strip()
             if not answer:
                 raise ValueError("Empty final summary")
-        except Exception as exc:
-            record("api_error", error_type=type(exc).__name__, mode="final_summary")
+        except Exception:
             st.session_state.summary_error = True
+            st.rerun()  # Display the existing manual summary-retry control immediately.
             return
         if stop_requested:
             save_assistant(answer, result, final_summary=True)
@@ -422,10 +510,10 @@ else:
                             answer = answer.replace(END_MARKER, "").strip()
                             if not answer:
                                 raise ValueError("Empty model response")
-                        except Exception as exc:
-                            record("api_error", error_type=type(exc).__name__,
-                                   mode="free_conversation")
-                            st.error("응답을 생성하지 못했습니다. 연구자에게 알려 주세요.")
+                        except Exception:
+                            if elapsed_seconds() >= SESSION_SECONDS:
+                                st.rerun()
+                            st.error(CHAT_ERROR_MESSAGE)
                         else:
                             if stop_requested:
                                 save_assistant(answer, result)
