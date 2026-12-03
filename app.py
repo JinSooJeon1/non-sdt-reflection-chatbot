@@ -355,6 +355,41 @@ def finalize_session() -> None:
     st.rerun()
 
 
+def scroll_to_final_summary() -> None:
+    """Scroll to the summary after the final full-page rerun has rendered it."""
+    script = """
+    <script>
+    (() => {
+        const doc = document;
+        const win = doc.defaultView;
+        let tries = 0;
+        function revealSummary() {
+            const target = doc.getElementById("reflection-final-summary");
+            if (!target || !target.getClientRects().length) {
+                if (++tries < 30) win.setTimeout(revealSummary, 100);
+                return;
+            }
+            target.scrollIntoView({behavior: "instant", block: "start"});
+            // A second pass accounts for layout changes during the final rerun.
+            win.setTimeout(() => {
+                const current = doc.getElementById("reflection-final-summary");
+                if (current) current.scrollIntoView({behavior: "instant", block: "start"});
+            }, 250);
+        }
+        win.setTimeout(revealSummary, 150);
+    })();
+    </script>
+    """
+    try:
+        # Current Streamlit versions can execute static JavaScript directly.
+        st.html(script, unsafe_allow_javascript=True)
+    except (AttributeError, TypeError):
+        # Compatibility with older Streamlit versions used by existing deployments.
+        from streamlit.components.v1 import html
+        html(script.replace("const doc = document;", "const doc = window.parent.document;"),
+             height=0, width=0)
+
+
 st.title("감정 성찰")
 
 # Initialize session state.
@@ -463,13 +498,25 @@ else:
             st.markdown("**남은 시간: 00:00**")
 
     # Display all messages, including the initial assistant greeting.
-    for message in st.session_state.messages:
+    normal_completion = (
+        st.session_state.status == "ended"
+        and st.session_state.get("end_reason") == "time_limit"
+    )
+    for i, message in enumerate(st.session_state.messages):
+        if normal_completion and i == len(st.session_state.messages) - 1:
+            st.markdown(
+                '<div id="reflection-final-summary" style="height:0; scroll-margin-top:4rem;"></div>',
+                unsafe_allow_html=True,
+            )
         with st.chat_message(message["role"]):
             st.write(message["content"])
 
     if st.session_state.status == "ended":
-        if st.session_state.get("end_reason") == "time_limit":
+        if normal_completion:
             st.success("성찰이 종료되었습니다. 연구자의 다음 안내에 따라 주세요.")
+            if not st.session_state.get("final_summary_scroll_shown", False):
+                scroll_to_final_summary()
+                st.session_state.final_summary_scroll_shown = True
         else:
             st.info("대화가 중단되었습니다. 연구자의 안내를 받아 주세요.")
 
