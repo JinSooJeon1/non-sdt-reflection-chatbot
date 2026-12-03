@@ -572,7 +572,7 @@ else:
 
     if st.session_state.status == "ended":
         if normal_completion:
-            st.success("성찰이 종료되었습니다. 연구자의 다음 안내에 따라 주세요.")
+            st.success("성찰이 종료되었습니다. 우측 상단의 '다음으로 넘어가기' 를 눌러주세요.")
             if not st.session_state.get("final_summary_scroll_shown", False):
                 scroll_to_final_summary()
                 st.session_state.final_summary_scroll_shown = True
