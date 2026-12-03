@@ -71,6 +71,67 @@ st.set_page_config(
 )
 
 
+# Mobile-only styling. Keep the timer out of the scrolling conversation while
+# leaving the desktop layout and the session timing logic unchanged.
+st.html("""
+<style>
+@media (max-width: 767px) {
+    /* Leave room for Streamlit's own header above the fixed clock. */
+    #reflection-session-clock {
+        position: fixed;
+        top: 3.75rem;
+        left: 0;
+        right: 0;
+        z-index: 1000;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
+        height: 2.5rem;
+        margin: 0;
+        padding: 0.35rem 1rem;
+        background: #f8fafc;
+        color: #1f2937;
+        border-bottom: 1px solid #dce2e9;
+        font-size: 14px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.4;
+    }
+    /* Reserve space so the first content is not hidden behind the clock. */
+    [data-testid="stMainBlockContainer"]:has(#reflection-session-clock) {
+        padding-top: 7rem;
+    }
+    [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"],
+    [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] p,
+    [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] li,
+    [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] blockquote {
+        font-size: 14px;
+        line-height: 1.5;
+    }
+    [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] :is(h1, h2, h3, h4, h5, h6) {
+        font-size: 16px;
+        line-height: 1.4;
+    }
+    /* Keep input at 16px to avoid automatic focus zoom in iOS Safari. */
+    [data-testid="stChatInput"] textarea {
+        font-size: 16px;
+    }
+}
+</style>
+""")
+
+
+def render_clock(remaining: int) -> None:
+    """Use the same timer markup for running and expired sessions."""
+    remaining = max(0, remaining)
+    st.markdown(
+        f'<p id="reflection-session-clock"><strong>남은 시간: '
+        f'{remaining // 60:02d}:{remaining % 60:02d}</strong></p>',
+        unsafe_allow_html=True,
+    )
+
+
 def get_setting(name: str) -> str:
     """Read a server-side setting without exposing its value to participants."""
     try:
@@ -483,9 +544,7 @@ else:
             return
         elapsed = elapsed_seconds()
         remaining = max(0, math.ceil(SESSION_SECONDS - elapsed))
-        st.markdown(
-            f"**남은 시간: {remaining // 60:02d}:{remaining % 60:02d}**"
-        )
+        render_clock(remaining)
         # A full rerun starts the final summary at 15 minutes.
         if elapsed >= SESSION_SECONDS and not st.session_state.summary_error:
             st.rerun()
@@ -495,7 +554,7 @@ else:
         if elapsed_seconds() < SESSION_SECONDS:
             show_clock()
         else:
-            st.markdown("**남은 시간: 00:00**")
+            render_clock(0)
 
     # Display all messages, including the initial assistant greeting.
     normal_completion = (
