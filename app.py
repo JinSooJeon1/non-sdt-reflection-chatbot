@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -49,15 +50,10 @@ CLOSING = (
 
 def make_greeting(participant: str) -> str:
     return (
-        f"{participant}님, 끝까지 편안하게 대화에 참여해 주시면 감사하겠습니다. "
-        "원하지 않는 질문은 건너뛰거나 언제든 대화를 중단하셔도 돼요.\n\n"
-        "안녕하세요. 오늘은 함께 최근의 경험과 그때 느꼈던 감정을 살펴보려고 해요. "
-        "자신의 감정을 조금 더 깊이 이해하고, 마음의 부담을 덜어낼 수 있도록 "
+        f"{participant}님, 안녕하세요! 오늘은 함께 {participant}님의 경험과 그때 느꼈던 감정을 살펴보려고 해요. "
+        "자신의 감정을 조금 더 깊이 이해하고, 함께 마음의 부담을 덜어낼 수 있도록 "
         "솔직하고 편안하게 이야기를 나눠봐요.\n\n"
-        "하루를 한 편의 영화처럼 떠올려 보면, 사소한 장면이 더 오래 기억에 남을 때도 있잖아요. "
-        "가벼운 이야기부터 시작해도 좋아요.\n\n"
-        "최근에 마음이 힘들거나 고민이 되었던 경험이나 상황이 있다면 "
-        "편하게 이야기해 주시겠어요?"
+        "최근에 마음이 힘들거나 고민이 되었던 경험이나 상황이 있다면 편하게 이야기해 주시겠어요?"
     )
 
 
@@ -337,13 +333,24 @@ if st.session_state.status == "not_started":
 # Chat interface.
 else:
     @st.fragment(run_every="1s")
-    def check_deadline() -> None:
-        # No visible countdown and no time-based conversation stages.
-        # A full rerun begins finalization even if no new message is submitted.
-        if (st.session_state.status == "active"
-                and not st.session_state.summary_error
-                and elapsed_seconds() >= SESSION_SECONDS):
+    def show_clock() -> None:
+        if st.session_state.status != "active":
+            return
+        elapsed = elapsed_seconds()
+        remaining = max(0, math.ceil(SESSION_SECONDS - elapsed))
+        st.markdown(
+            f"**남은 시간: {remaining // 60:02d}:{remaining % 60:02d}**"
+        )
+        # A full rerun starts the final summary at 15 minutes.
+        if elapsed >= SESSION_SECONDS and not st.session_state.summary_error:
             st.rerun()
+
+    # Show the countdown above the conversation, as in the original UI.
+    if st.session_state.status == "active":
+        if elapsed_seconds() < SESSION_SECONDS:
+            show_clock()
+        else:
+            st.markdown("**남은 시간: 00:00**")
 
     # Display all messages, including the initial assistant greeting.
     for message in st.session_state.messages:
@@ -360,11 +367,6 @@ else:
         st.error("기록 저장 오류로 성찰이 중지되었습니다. 연구자에게 알려 주세요.")
 
     else:
-        # Voluntary withdrawal is always allowed, including before 15 minutes.
-        if st.button("대화 중단", key="withdraw"):
-            finish("participant_withdrawal")
-            st.rerun()
-
         if elapsed_seconds() >= SESSION_SECONDS:
             if st.session_state.summary_error:
                 st.error("최종 요약을 생성하지 못했습니다. 연구자에게 알려 주세요.")
@@ -374,8 +376,6 @@ else:
             else:
                 finalize_session()
         else:
-            check_deadline()
-
             user_text = st.chat_input("메시지를 입력하세요", max_chars=4000)
 
             if user_text:
