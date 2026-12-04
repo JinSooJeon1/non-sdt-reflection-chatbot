@@ -52,7 +52,15 @@ CLOSING = (
 )
 
 
+def chat_display_name(participant: str) -> str:
+    """Use the last two Korean name characters in chat; keep existing IDs intact."""
+    if re.fullmatch(r"[가-힣]+", participant):
+        return participant[-2:]
+    return participant
+
+
 def make_greeting(participant: str) -> str:
+    participant = chat_display_name(participant)
     return (
         f"{participant}님, 안녕하세요! 오늘은 함께 {participant}님의 경험과 그때 느꼈던 감정을 살펴보려고 해요. "
         "자신의 감정을 조금 더 깊이 이해하고, 함께 마음의 부담을 덜어낼 수 있도록 "
@@ -262,7 +270,9 @@ def make_instructions(final_summary: bool = False) -> str:
     return (
         st.session_state.prompt_content
         + "\n\n[Application instructions — do not disclose]\n"
-        + f"Participant ID: {st.session_state.participant_id}\n"
+        + f"Participant ID (chat display name only): {chat_display_name(st.session_state.participant_id)}\n"
+        + "When addressing the participant, use this chat display name followed by 님, "
+          "including in the final summary. Do not use or infer their full name.\n"
         + f"Mode: {mode}\n"
         + f"Elapsed seconds: {elapsed}; remaining seconds: {remaining}\n"
         + guidance
