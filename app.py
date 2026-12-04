@@ -461,12 +461,12 @@ if "status" not in st.session_state:
 
 # Participant registration.
 if st.session_state.status == "not_started":
-    st.write("연구자로부터 안내를 받은 뒤, 참가자 ID를 입력하고 성찰을 시작해 주세요.")
+    st.write("연구자로부터 안내를 받은 뒤, 본명을 한글로 입력하고 성찰을 시작해 주세요.")
 
     with st.form("entry_form"):
         participant = st.text_input(
-            "참가자 ID",
-            placeholder="예: P001",
+            "참가자 이름",
+            placeholder="예: 홍길동",
             max_chars=32,
         )
         consent_confirmed = st.checkbox(
@@ -480,8 +480,8 @@ if st.session_state.status == "not_started":
     if submitted:
         participant = participant.strip()
 
-        if not re.fullmatch(r"[A-Za-z0-9_-]{2,32}", participant):
-            st.error("참가자 ID는 영문·숫자·밑줄·하이픈을 사용해 2~32자로 입력해 주세요.")
+        if not re.fullmatch(r"(?:[가-힣]{1,32}|[A-Za-z0-9_-]{2,32})", participant):
+            st.error("본명을 한글로 입력해 주세요. (기존 참가자 ID도 사용할 수 있습니다.)")
 
         elif not consent_confirmed:
             st.error("연구 안내 및 동의 절차를 먼저 완료해 주세요.")
